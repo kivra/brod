@@ -444,7 +444,8 @@ handle_call({subscribe, Pid, Options}, _From,
       %% Ensure connection is established before replying this call
       %% because we may need the connection
       %% to resolve begin offset (latest/earliest)
-      case maybe_init_connection(State0) of
+      State1 = maybe_reset_connection_on_subscribe(State0),
+      case maybe_init_connection(State1) of
         {ok, State} ->
           handle_subscribe_call(Pid, Options, State);
         {{error, Reason}, State} ->
@@ -1019,17 +1020,101 @@ handle_batch_leader_epochs(Batches, State0) ->
       State
   end.
 
+%% The connection kept from an earlier subscription may be to a stale
+%% leader. The leader epoch of the committed offset fences it, see
+%% update_leader_epoch_from_client/1. Without a committed leader epoch
+%% (committed by an older client, set by a tool, or a broker before
+%% Kafka 2.1), look up the partition leader again, and reconnect if it
+%% has moved. If the lookup fails, keep the connection.
+-spec maybe_reset_connection_on_subscribe(state()) -> state().
+maybe_reset_connection_on_subscribe(#state{connection = ?undef} = State) ->
+  State;
+maybe_reset_connection_on_subscribe(State0) ->
+  State = ensure_leader_epochs(State0),
+  case committed_leader_epoch(State) < 0 andalso leader_moved(State) of
+    true ->
+      ok = drop_connection(State),
+      State#state{ connection      = ?undef
+                 , connection_mref = ?undef
+                 , last_req_ref    = ?undef
+                 };
+    false ->
+      State
+  end.
+
+%% Whether the partition leader is another broker than the one of the
+%% current connection. False if the lookup fails.
+-spec leader_moved(state()) -> boolean().
+leader_moved(#state{ client_pid = ClientPid
+                   , bootstrap  = ?IGNORE
+                   , topic      = Topic
+                   , partition  = Partition
+                   , connection = Connection
+                   }) ->
+  %% Shared connection: the client returns the one it has to the leader
+  case brod_client:get_leader_connection(ClientPid, Topic, Partition) of
+    {ok, Pid} -> Pid =/= Connection;
+    {error, _} -> false
+  end;
+leader_moved(#state{ client_pid = ClientPid
+                   , bootstrap  = ?GET_FROM_CLIENT
+                   } = State) ->
+  case brod_client:get_bootstrap(ClientPid) of
+    {ok, Bootstrap} -> leader_moved(State#state{bootstrap = Bootstrap});
+    {error, _} -> false
+  end;
+leader_moved(#state{ bootstrap  = Bootstrap
+                   , topic      = Topic
+                   , partition  = Partition
+                   , connection = Connection
+                   }) ->
+  case kpro_connection:get_endpoint(Connection) of
+    {ok, {Host, Port}} ->
+      case lookup_leader(Bootstrap, Topic, Partition) of
+        {ok, {LeaderHost, LeaderPort}} ->
+          LeaderPort =/= Port orelse host_str(LeaderHost) =/= host_str(Host);
+        {error, _} ->
+          false
+      end;
+    {error, _} ->
+      %% The connection is down: reconnect
+      true
+  end.
+
+%% Look up the partition leader through a temporary bootstrap connection.
+-spec lookup_leader(brod:bootstrap(), topic(), partition()) ->
+        {ok, kpro:endpoint()} | {error, any()}.
+lookup_leader(Endpoints, Topic, Partition) when is_list(Endpoints) ->
+  lookup_leader({Endpoints, []}, Topic, Partition);
+lookup_leader({Endpoints, ConnCfg}, Topic, Partition) ->
+  #{timeout := Timeout} = brod_utils:kpro_connection_options(ConnCfg),
+  Discover =
+    fun(Conn) ->
+        kpro:discover_partition_leader(Conn, Topic, Partition, Timeout)
+    end,
+  try
+    kpro_brokers:with_connection(Endpoints, ConnCfg, Discover)
+  catch
+    throw:Reason -> {error, Reason}
+  end.
+
+host_str(Host) when is_binary(Host) -> binary_to_list(Host);
+host_str(Host) -> Host.
+
+-spec committed_leader_epoch(state()) -> kpro:leader_epoch().
+committed_leader_epoch(#state{leader_epochs = ?undef}) ->
+  -1;
+committed_leader_epoch(#state{ leader_epochs = Tab
+                             , topic         = Topic
+                             , partition     = Partition
+                             }) ->
+  brod_leader_epochs:committed_epoch(Tab, Topic, Partition).
+
 %% Take the leader epoch of the committed offset, if the client knows it.
 -spec update_leader_epoch_from_client(state()) -> state().
 update_leader_epoch_from_client(State0) ->
-  case ensure_leader_epochs(State0) of
-    #state{leader_epochs = ?undef} = State ->
-      State;
-    #state{leader_epochs = Tab, topic = Topic, partition = Partition} = State ->
-      update_leader_epoch(State,
-                          brod_leader_epochs:committed_epoch(Tab, Topic,
-                                                            Partition))
-  end.
+  State = ensure_leader_epochs(State0),
+  update_leader_epoch(State, committed_leader_epoch(State)).
 
 -spec update_leader_epoch(state(), kpro:leader_epoch()) -> state().
 update_leader_epoch(#state{leader_epoch = Epoch0} = State, Epoch) ->
